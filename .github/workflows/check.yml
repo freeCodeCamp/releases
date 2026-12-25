@@ -1,0 +1,35 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare each port with the table of the proxies
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/maps.yml" --retry 5 https://raw.githubusercontent.com/freeCodeCamp/infra/main/ansible/vars/vultr-maps.yml
+          bad=0
+          for file in */*/*.yaml; do
+            name=$(basename "$file" .yaml)
+            [[ "$name" == kustomization ]] && continue
+            key=$(sed 's/^news-/jms-/; s/^learn-/client-/' <<<"$name")
+            want=$(KEY=$key yq '.vultr_maps_k3s_ports[strenv(KEY)]' "$RUNNER_TEMP/maps.yml")
+            have=$(yq -N '.metadata.name + " " + .spec.values.nodePort' "$file" | paste -sd, -)
+            if [[ "$have" != "$name $want" ]]; then
+              echo "::error file=$file::The name and the port of the proxies are $name $want, but the file says $have"
+              bad=1
+            fi
+          done
+          exit "$bad"

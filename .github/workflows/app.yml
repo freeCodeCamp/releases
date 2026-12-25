@@ -1,0 +1,291 @@
+name: app
+run-name: ${{ inputs.env || github.event.client_payload.env }} ${{ inputs.app || github.event.client_payload.app }} ${{ inputs.action || 'deploy' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Environment
+        type: choice
+        options: [tst, stg, prd]
+      app:
+        description: App. `learn` and `news` alone mean all their languages
+        type: choice
+        options:
+          - api
+          - socrates
+          - learn
+          - learn-ara
+          - learn-chn
+          - learn-cnt
+          - learn-eng
+          - learn-esp
+          - learn-ger
+          - learn-ita
+          - learn-jpn
+          - learn-kor
+          - learn-por
+          - learn-swa
+          - learn-ukr
+          - news
+          - news-chn
+          - news-eng
+          - news-esp
+          - news-ita
+          - news-jpn
+          - news-kor
+          - news-por
+          - news-ukr
+      action:
+        description: Action
+        type: choice
+        options: [rollback, restart, scale, deploy]
+      copies:
+        description: "Only for scale: number of copies, up to 20, at least 3 in prd"
+        type: string
+      digest:
+        description: "Only for deploy of api, socrates or one News language: image digest, sha256:..."
+        type: string
+  repository_dispatch:
+    types: [deploy]
+
+permissions: {}
+
+env:
+  TARGET: ${{ inputs.env || github.event.client_payload.env }}
+  APP: ${{ inputs.app || github.event.client_payload.app }}
+  ACTION: ${{ inputs.action || 'deploy' }}
+  GH_TOKEN: ${{ github.token }}
+  VERSION_OF: "{image: {digest: .image.digest}, env: (.env // {} | {CLIENT_RELEASE, CLIENT_RELEASE_SHA256, DEPLOYMENT_VERSION})}"
+  NAMED: select(.kind == "HelmRelease") | .metadata.name + " " + .spec.values.image.digest
+  HEALTHY: first(.data.repository.ref.target.history.nodes[] | select(.status.context.state == "SUCCESS") | .oid)
+  REPORTED: first(.data.repository.ref.target.history.nodes[] | select(.status.context) | .oid)
+  SINCE: |
+    .data.repository.ref.target | .changed.nodes[0].oid as $changed
+    | .history.nodes | .[:((map(.oid) | index(env.COMMIT)) // -1) + 1]
+    | if any(.[:-1][]; .oid == $changed) then "NEWER" else map(.status.context.state // empty) | first // empty end
+  QUERY: |
+    query($owner: String!, $repo: String!, $status: String!) {
+      repository(owner: $owner, name: $repo) {
+        ref(qualifiedName: "refs/heads/main") {
+          target { ... on Commit {
+            history(first: 100) { nodes { oid status { context(name: $status) { state } } } }
+            changed: history(first: 1, path: $status) { nodes { oid } }
+          } }
+        }
+      }
+    }
+
+jobs:
+  change:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: change-${{ inputs.env || github.event.client_payload.env }}-${{ startsWith(inputs.app || github.event.client_payload.app, 'learn') && 'learn' || startsWith(inputs.app || github.event.client_payload.app, 'news') && 'news' || inputs.app || github.event.client_payload.app }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      statuses: read
+    env:
+      BY: ${{ github.event.client_payload.by || github.actor }}
+      COPIES: ${{ inputs.copies }}
+      DIGEST: ${{ inputs.digest }}
+      VERSIONS: ${{ toJSON(github.event.client_payload.versions) }}
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+      folder: ${{ steps.file.outputs.folder }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Check the request
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$TARGET" =~ ^(tst|stg|prd)$ ]] || fail "The environment is tst, stg or prd"
+          [[ "$APP" =~ ^[a-z]+(-[a-z]+)?$ ]] || fail "This is not an app name"
+          [[ "$BY" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || fail "by is one GitHub name"
+          case "$ACTION" in
+            scale)
+              low=1
+              [[ "$TARGET" != prd ]] || low=3
+              [[ "$COPIES" =~ ^([1-9]|1[0-9]|20)$ && "$COPIES" -ge $low ]] || fail "copies is a number from $low to 20" ;;
+            deploy)
+              if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                [[ "$APP" =~ ^(api|socrates|news-[a-z]+)$ ]] || fail "Start this deploy in the app's own repo"
+                [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || fail "digest is sha256: and 64 characters"
+              else
+                jq -e --arg app "$APP" 'type == "object" and length > 0 and all(to_entries[];
+                  (.key | . == $app or startswith($app + "-")) and (.key | test("\\A[a-z]+(-[a-z]+)?\\z"))
+                  and (.value | keys - ["env", "image"] == [])
+                  and (.value.image | keys == ["digest"] and (.digest | test("\\Asha256:[a-f0-9]{64}\\z")))
+                  and ({env: {}} + .value | .env | type == "object"
+                    and keys - ["CLIENT_RELEASE", "CLIENT_RELEASE_SHA256", "DEPLOYMENT_VERSION"] == []
+                    and all(.[]; test("\\A[A-Za-z0-9._-]+\\z"))))' <<<"$VERSIONS" >/dev/null || fail "versions has a wrong form"
+              fi ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Change the app file
+        id: file
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          version() { yq -o=json '.spec.values' | jq -c "$VERSION_OF"; }
+          folder=$TARGET/${APP%%-*}
+          [[ -d "$folder" ]] || fail "$TARGET has no $APP"
+          echo "folder=$folder" >>"$GITHUB_OUTPUT"
+          cd "$folder"
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            names=$(jq -r 'keys[]' <<<"$VERSIONS")
+          elif [[ "$APP" == *-* ]]; then
+            names=$APP
+          else
+            names=$(yq '.resources[] | sub("\.yaml$", "")' kustomization.yaml)
+          fi
+          known=
+          if [[ "$ACTION" =~ ^(deploy|rollback)$ ]]; then
+            wanted=$HEALTHY
+            [[ "$ACTION" != rollback ]] || wanted=$REPORTED
+            known=$(gh api graphql -f query="$QUERY" -f owner="$GITHUB_REPOSITORY_OWNER" \
+              -f repo="${GITHUB_REPOSITORY#*/}" -f status="$folder" --jq "$wanted")
+            git pull -q --ff-only origin main
+          fi
+          if [[ "$ACTION" == rollback ]]; then
+            read -r last subject < <(git log -1 --format='%H %s' -- .)
+            [[ "$subject" != revert\(* ]] || git merge-base --is-ancestor "$last" "${known:-$last^}" ||
+              fail "The failed change was already undone. Git names $(yq -N "$NAMED" ./*.yaml | paste -sd, -). To go further back, wait for the report of Flux and run it again"
+          fi
+
+          for name in $names; do
+            file=$name.yaml
+            good=good/$name.json
+            new=
+            [[ -f "$file" && -f "$good" ]] || fail "$TARGET has no $name"
+            case "$ACTION" in
+              deploy)
+                if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+                  new=$(jq -c --arg name "$name" '.[$name]' <<<"$VERSIONS")
+                else
+                  new=$(yq -o=json '.spec.values' "$file" | jq -c --arg digest "$DIGEST" '
+                    {image: {$digest}} + if .env.DEPLOYMENT_VERSION then {env: {DEPLOYMENT_VERSION: $digest[7:19]}} else {} end')
+                fi ;;
+              rollback)
+                rest=$(jq --argjson now "$(version <"$file")" 'until(.[0] != $now; .[1:])' "$good")
+                new=$(jq -ce '.[0] // empty' <<<"$rest") || fail "There is no earlier healthy version of $name"
+                jq '.[1:]' <<<"$rest" >"$good"
+                echo "::notice::$name goes back to $(jq -r '.image.digest' <<<"$new")" ;;
+              scale)
+                [[ "$(yq '.spec.values.autoscaling.enabled // false' "$file")" == false ]] ||
+                  fail "$name sets its number of copies itself. Change autoscaling.min in $file"
+                yq -i '.spec.values.replicas = env(COPIES)' "$file" ;;
+              restart)
+                AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) yq -i '.spec.values.restartedAt = strenv(AT)' "$file" ;;
+            esac
+            if [[ "$new" ]]; then
+              NEW=$new yq -i '.spec.values *= (env(NEW) | ... style="")
+                | del(.spec.values.env.[] | select(tag == "!!null")) | del(.spec.values.env | select(length == 0))' "$file"
+            fi
+            if [[ "$ACTION" == deploy && "$known" ]] && ! git diff --quiet -- "$file" && git cat-file -e "$known:./$file"; then
+              list=$(jq --argjson was "$(git show "$known:./$file" | version)" --argjson is "$(version <"$file")" \
+                'if .[0] != $was and $was != $is then [$was] + .[:9] else . end' "$good")
+              echo "$list" >"$good"
+            fi
+          done
+
+      - name: Commit
+        id: commit
+        run: |
+          git add .
+          if git diff --cached --quiet; then
+            echo "::notice::The file already says this"
+          else
+            git config user.name "$GITHUB_ACTOR"
+            git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+            git commit -m "chore($TARGET): $ACTION $APP" -m "By $BY" \
+              -m "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            tries=0
+            until git push origin main; do
+              ((++tries < 5)) || { echo "::error::The push failed 5 times. Nothing changed"; exit 1; }
+              git pull --rebase origin main
+            done
+          fi
+          echo "commit=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+  result:
+    needs: change
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: result-${{ needs.change.outputs.attempt == github.run_attempt && needs.change.outputs.folder || github.run_id }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      statuses: read
+    env:
+      COMMIT: ${{ needs.change.outputs.commit }}
+      FOLDER: ${{ needs.change.outputs.folder }}
+      ATTEMPT: ${{ needs.change.outputs.attempt }}
+    steps:
+      - name: Wait for Flux
+        id: flux
+        env:
+          MINUTES: 30
+        run: |
+          [[ "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || { echo "::error::Start a new run"; exit 1; }
+          state=
+          until [[ "$state" ]] || ((SECONDS > MINUTES * 60)); do
+            sleep 15
+            state=$(gh api graphql -f query="$QUERY" -f owner="$GITHUB_REPOSITORY_OWNER" \
+              -f repo="${GITHUB_REPOSITORY#*/}" -f status="$FOLDER" --jq "$SINCE") || state=
+          done
+          [[ "$state" == NEWER ]] || echo "state=$state" >>"$GITHUB_OUTPUT"
+          case "$state" in
+            SUCCESS) echo "::notice::$TARGET $APP: $ACTION is live and healthy" ;;
+            NEWER)
+              echo "::error::A newer change of $FOLDER came in. Nothing was undone here. If no newer run waits, check the app, and run rollback only if it is not healthy"
+              exit 1 ;;
+            "")
+              echo "::error::No answer from Flux. Git may name a failed version, or the app may be paused. To go back: gh workflow run app.yml -R $GITHUB_REPOSITORY -f env=$TARGET -f app=$APP -f action=rollback"
+              exit 1 ;;
+            *) echo "::error::$TARGET $APP: $ACTION failed. The old copies still run"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: failure() && steps.flux.outputs.state != ''
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Undo the change
+        if: failure() && steps.flux.outputs.state != ''
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          version() { git show "$1" | yq -o=json '.spec.values' | jq -c "$VERSION_OF"; }
+          newer="A newer change of $FOLDER came in. Nothing was undone here. If no newer run waits, check the app, and run rollback only if it is not healthy"
+          healthy=$(gh api graphql -f query="$QUERY" -f owner="$GITHUB_REPOSITORY_OWNER" \
+            -f repo="${GITHUB_REPOSITORY#*/}" -f status="$FOLDER" --jq "$HEALTHY")
+          git pull -q --ff-only origin main
+          git diff --quiet "$COMMIT" HEAD -- "$FOLDER" || fail "$newer"
+          [[ "$healthy" ]] || fail "There is no healthy version of $FOLDER in the newest 100 commits. Nothing changed"
+          git restore --source="$healthy" --staged --worktree -- "$FOLDER"
+          ! git diff --cached --quiet || fail "Git already names the last healthy state of $FOLDER. Nothing changed"
+          for good in "$FOLDER"/good/*.json; do
+            name=${good##*/}
+            file=$FOLDER/${name%.json}.yaml
+            list=$(jq --argjson failed "$(version "HEAD:$file")" --argjson now "$(version ":$file")" \
+              'if $failed != $now then map(select(. != $failed)) else . end' "$good")
+            echo "$list" >"$good"
+          done
+          git add "$FOLDER"
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          git commit -m "revert($TARGET): ${FOLDER#*/} to ${healthy:0:7}"
+          tries=0
+          until git push origin main; do
+            ((++tries < 5)) || fail "The push failed 5 times. Git still names the failed version. Run rollback"
+            git pull --rebase origin main || fail "$newer"
+            git diff --quiet "$COMMIT" HEAD^ -- "$FOLDER" || fail "$newer"
+          done
+          echo "::notice::Undone: $FOLDER is as at ${healthy:0:7}. Git names:"
+          yq -N "$NAMED" "$FOLDER"/*.yaml

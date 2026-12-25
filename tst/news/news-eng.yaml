@@ -1,0 +1,46 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: news-eng
+  namespace: apps
+spec:
+  interval: 10m
+  timeout: 9m
+  chartRef:
+    kind: OCIRepository
+    name: app
+  serviceAccountName: install
+  driftDetection:
+    mode: enabled
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      remediateLastFailure: true
+  values:
+    image:
+      repository: registry.digitalocean.com/example/dev/news-english
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    imagePullSecrets:
+      - name: docr
+    port: 3000
+    nodePort: 31101
+    replicas: 8
+    runAsUser: 1000
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    probes:
+      startup:
+        failures: 6
+      ready:
+        timeout: 10
+      live:
+        timeout: 10
+    writableDirs:
+      - path: /tmp
+        size: 128Mi
